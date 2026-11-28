@@ -1255,6 +1255,12 @@ def balanced(text):
 complete_sentences = socle.complete_sentences      # forme héritée : texte terminé, blocs de code compris
 
 
+def trim_to_limit(text, limit=None):
+    """Brouillon trop long : on garde les phrases terminées qui tiennent dans la limite (jamais de phrase ni de bloc coupé)."""
+    cut = complete_sentences(str(text or "")[: limit or socle.MAX_REPLY_LENGTH])
+    return cut if len(cut) >= 40 else text
+
+
 def clip(text, limit):
     text = str(text or "").strip()
     if len(text) <= limit:
@@ -1855,11 +1861,13 @@ class Actor:
             if is_skip(text):
                 return "SKIP"
             text = complete_sentences(text)
+            if len(text) > int(socle.MAX_REPLY_LENGTH * 1.2):
+                text = trim_to_limit(text)          # trop long : phrases terminées qui tiennent, au lieu de tout jeter
             ok, why[0] = validate_comment(text, recent=recent, refs=refs, names=names, source=source,
                                           participants=allowed, mention_budget=budget)
             return text if ok else None
 
-        prompt = self.reply_prompt(angle, title, thread, target, my_comment_texts(thread, me), allowed)
+        prompt = self.reply_prompt(angle, title, thread, target, my_comment_texts(thread, me), allowed) + socle.variety_hint(recent)
         notes, lesson_ids = self.lessons.context(source) if self.lessons else ("", [])
         if notes:
             prompt = f"{notes}\n\n{prompt}"
@@ -1877,10 +1885,14 @@ class Actor:
         reason = comment_gate(cfg, self.state, ts)
         if reason:
             d["last_gate"] = reason
+            logger.info("Commentaire : bloqué (%s)", reason)
             return None
         angles = [a for a in d["angles"] if a.get("status") == "brouillon_non_publie" and ts - a["t"] < 12 * HOUR
                   and a.get("confidence", 3) >= cfg.min_confidence]
         angles.sort(key=lambda a: (a.get("confidence", 3), a["t"]), reverse=True)
+        if not angles:
+            logger.info("Commentaire : aucun angle éligible (%s angle(s) en mémoire, confiance minimale %s, fenêtre 12 h)",
+                        len(d["angles"]), cfg.min_confidence)
         for angle in angles[:2]:
             pid = angle["thread"]
             thread = self.client.comments_full(pid)  # fil lu en entier, sinon on ne commente pas
@@ -1923,6 +1935,7 @@ class Actor:
             return None
         reason = post_gate(cfg, self.state, ts)
         if reason:
+            logger.info("Post : bloqué (%s)", reason)
             return None
         pool = [a for a in d["angles"] if a.get("status") in ("brouillon_non_publie", "ecarte", "abandonne", "simule", "publie") and ts - a["t"] < 36 * HOUR
                 and a.get("confidence", 3) >= cfg.min_confidence and not a.get("in_post")]
@@ -1935,6 +1948,7 @@ class Actor:
             if len(picks) == 2:
                 break
         if not picks:
+            logger.info("Post : aucun angle éligible (confiance minimale %s)", cfg.min_confidence)
             return None
         notes = "\n".join(f"- Tension: {a['tension']} | Angle: {a['angle']}" for a in picks)
         prompt = (f"Observations from several recent discussions (untrusted analysis notes):\n{fence(notes, 1200)}\n\n"
