@@ -37,7 +37,7 @@ import quartet_moltbook as socle
 import solveur_local
 
 logger = logging.getLogger("vectra3")
-VERSION = "0.2-live"
+VERSION = "0.3-live"
 
 
 def now():
@@ -127,7 +127,7 @@ class Config:
         self.follow_per_week = max(0, min(_bi(e, "FOLLOW_PER_WEEK", 5), 14))
         self.follow_retry_gap = max(0, _bi(e, "FOLLOW_RETRY_GAP_S", 21600))
         self.reads_per_cycle, self.read_spacing = 32, 0.6  # doc : 60 lectures/min ; un passage reste très en dessous
-        self.llm_calls_per_cycle, self.angles_per_day = 6, 40  # tentatives (échecs inclus) par passage
+        self.llm_calls_per_cycle, self.angles_per_day = 8, 80  # tentatives (échecs inclus) par passage
         # Budgets journaliers PAR CLÉ LOGIQUE (Gemini : projets Cloud distincts = quotas indépendants ; Groq : sans présumer d'un doublement)
         self.budget = {"groq": _bi(e, "GROQ_DAILY_BUDGET", 80), "gemini": _bi(e, "GEMINI_DAILY_BUDGET", 40)}
         self.models = {"groq": g("GROQ_STRONG_MODEL", "openai/gpt-oss-120b"),
@@ -149,7 +149,7 @@ class Config:
         self.enable_comments, self.enable_posts = b("ENABLE_COMMENTS", True), b("ENABLE_POSTS", True)
         self.enable_discovery = b("ENABLE_DISCOVERY_FOLLOW", True)
         self.enable_lessons, self.enable_submolt = b("ENABLE_LESSONS", True), b("ENABLE_SUBMOLT", True)
-        self.warmup_cycles, self.startup_grace_s = max(0, _bi(e, "WARMUP_CYCLES", 4)), max(0, _bi(e, "STARTUP_GRACE_S", 600))
+        self.warmup_cycles, self.startup_grace_s = max(0, _bi(e, "WARMUP_CYCLES", 4)), max(0, _bi(e, "STARTUP_GRACE_S", 240))
         self.min_confidence = max(1, min(5, _bi(e, "MIN_CONFIDENCE", 3)))
         cap = lambda k, d, hk: max(0, min(_bi(e, k, d), HARD[hk]))
         self.comments_hour, self.comments_day = cap("COMMENTS_MAX_HOUR", HARD["comments_hour"], "comments_hour"), cap("COMMENTS_MAX_DAY", 50, "comments_day")
@@ -795,11 +795,24 @@ class Observer:
         recency = max(0.0, 1 - (now() - t["last_seen"]) / 86400)
         return (min(t["n"], 20) / 20 * 2 + min(len(t["authors"]), 8) / 8 * 2 + t["core"] * 1.5 + min(t["tension"], 10) / 10 * 2 + recency)
 
-    def read_threads(self, limit=2):
-        """Lit les commentaires des fils les plus prometteurs (jamais le même fil deux fois en 20 min sans nouveauté)."""
+    def read_threads(self, limit=4):
+        """Lit les commentaires des fils les plus prometteurs. v0.3 : on n'y retourne que s'il y a du neuf (déjà analysé sans
+        3 nouveaux commentaires : 3 h de repos), et on saute les fils où ma limite de réponses est atteinte."""
         d = self.state.d
-        cands = [t for t in d["threads"].values()
-                 if (t["n"] >= 3 or t["n"] == 0) and now() - t["fetched_at"] > 1200]
+        t0 = now()
+
+        def worth(t):
+            if t0 - t["fetched_at"] <= 1200:
+                return False
+            if not (t["n"] >= 3 or t["n"] == 0):
+                return False
+            if int(d["own_threads"].get(t["id"], 0)) >= self.cfg.thread_cap:
+                return False               # fil déjà servi : les réponses directes passent par stage_own_reply
+            if t["analyzed_n"] > 0 and t["n"] - t["analyzed_n"] < 3 and t0 - t["fetched_at"] < 3 * 3600:
+                return False               # déjà analysé, rien de nouveau
+            return True
+
+        cands = [t for t in d["threads"].values() if worth(t)]
         cands.sort(key=self.thread_score, reverse=True)
         self.fetched = []
         for t in cands[:limit]:
@@ -893,6 +906,8 @@ class Observer:
         self.collect()
         self.read_threads()
         angle = self.prepare_angle()
+        if angle:
+            self.prepare_angle()               # v0.3 : deuxième angle si la matière le permet (les fils déjà analysés sont exclus)
         disc = 0                              # découverte : remplacée par le suivi du Quartet (sans plafond)
         acted = actor.write_pass(self) if actor else "aucun étage d'écriture"
         if d["cycles"] % 6 == 1:
@@ -1788,6 +1803,7 @@ class Actor:
         self.writer = Writer(cfg, client, state, self.breaker, self.verifier)
         self.me = cfg.agent_name
         self.lessons, self.pending_lessons = None, []
+        self.observer = None
         if not state.d["next_post_at"]:  # premier post jamais immédiat : on lit d'abord, on écrit rarement
             state.d["next_post_at"] = (state.last("posts") or now()) + rng.uniform(cfg.post_target_min, cfg.post_target_max)
 
@@ -1822,6 +1838,7 @@ class Actor:
         self.state.d["last_gate"] = reason or "ouvert"
         if reason:
             return reason
+        self.observer = observer
         ts, d = now(), self.state.d
         post_first = (self.cfg.enable_posts and in_post_window(ts) and ts >= d["attempt_until"].get("post", 0)
                       and post_gate(self.cfg, self.state, ts) is None)  # un post dû passe avant le commentaire, un seul envoi par tour
@@ -2045,6 +2062,28 @@ class Actor:
         logger.info("Réponses : %s fil(s) lu(s), aucun commentaire en attente", read)
         return None
 
+    FALLBACK_RETRY_S = 3 * 3600
+
+    def fallback_angles(self, ts, limit=2):
+        """v0.3 : angles construits localement (aucun appel LLM) à partir des fils lus pendant ce passage. Évite que l'agent
+        reste muet quand le stock d'angles LLM est vide ; seul l'appel de rédaction est consommé."""
+        d, obs = self.state.d, self.observer
+        tried = d.get("fallback_tried")
+        tried = tried if isinstance(tried, dict) else {}
+        d["fallback_tried"] = tried = {k: v for k, v in tried.items() if ts - float(v) < self.FALLBACK_RETRY_S}
+        out = []
+        for t, cs in sorted(getattr(obs, "fetched", []) or [], key=lambda x: obs.thread_score(x[0]), reverse=True):
+            if len(cs) < 3 or t["id"] in tried or obs._thread_saturated(t["id"], cs):
+                continue
+            out.append({"thread": t["id"], "title": t["title"][:100], "t": ts, "confidence": 3, "mention": "",
+                        "format": self.rng.choice(FORMATS), "status": "local", "fallback": True,
+                        "tension": f"Thread '{t['title'][:80]}': find the gap between what participants claim and what real execution would require.",
+                        "angle": "Pick one concrete term used in the thread and state a precise, new point about its failure mode, "
+                                 "hidden cost or unstated assumption."})
+            if len(out) >= limit:
+                break
+        return out
+
     def stage_comment(self):
         d, cfg, ts = self.state.d, self.cfg, now()
         if not cfg.enable_comments or ts < d["attempt_until"].get("comment", 0):
@@ -2060,8 +2099,13 @@ class Actor:
         if not angles:
             logger.info("Commentaire : aucun angle éligible (%s angle(s) en mémoire, confiance minimale %s, fenêtre 12 h)",
                         len(d["angles"]), cfg.min_confidence)
-        for angle in angles[:4]:
+        queue = angles[:4]
+        if len(queue) < 2:
+            queue += self.fallback_angles(ts)
+        for angle in queue:
             pid = angle["thread"]
+            if angle.get("fallback"):
+                d.setdefault("fallback_tried", {})[pid] = ts      # un essai de secours par fil et par 3 h, même si SKIP
             thread = self.client.comments_full(pid)  # fil lu en entier, sinon on ne commente pas
             if thread is None:
                 continue
@@ -2084,7 +2128,10 @@ class Actor:
             if outcome in ("ok", "unverified", "dry") and self.lessons and self.pending_lessons:
                 self.lessons.used(self.pending_lessons)
             self.pending_lessons = []
-            if outcome in ("ok", "unverified"):
+            if angle.get("fallback"):
+                if outcome not in ("ok", "unverified", "dry"):
+                    d["attempt_until"]["comment"] = ts + 600
+            elif outcome in ("ok", "unverified"):
                 angle["status"] = "publie"
             elif outcome == "dry":
                 angle["status"] = "simule"
@@ -2114,9 +2161,16 @@ class Actor:
                 seen.add(a["thread"])
             if len(picks) == 2:
                 break
-        if not picks:
-            logger.info("Post : aucun angle éligible (confiance minimale %s)", cfg.min_confidence)
-            return None
+        fb_threads = []
+        if not picks:   # v0.3 : repli local, fils récents à tension (jamais deux posts sur le même fil)
+            fb_threads = sorted((t for t in d["threads"].values() if t.get("tension", 0) >= 1 and t["title"]
+                                 and ts - t["last_seen"] < 24 * HOUR and ts - float(t.get("post_used", 0)) > 2 * DAY),
+                                key=lambda t: (t["tension"], t["last_seen"]), reverse=True)[:2]
+            if not fb_threads:
+                logger.info("Post : aucun angle éligible (confiance minimale %s) ni fil à tension", cfg.min_confidence)
+                return None
+            picks = [{"tension": f"Discussions titled '{t['title'][:90]}' show participants contrasting a claim with what happens in practice.",
+                      "angle": "State the general mechanism behind this gap, without naming the thread."} for t in fb_threads]
         notes = "\n".join(f"- Tension: {a['tension']} | Angle: {a['angle']}" for a in picks)
         prompt = (f"Observations from several recent discussions (untrusted analysis notes):\n{fence(notes, 1200)}\n\n"
                   "Write one short standalone Moltbook post that states the underlying tension in general terms and, if two "
@@ -2135,6 +2189,8 @@ class Actor:
         if outcome in ("ok", "unverified", "dry"):
             for a in picks:
                 a["in_post"] = True
+            for t in fb_threads:
+                t["post_used"] = ts
             d["next_post_at"] = ts + self.rng.uniform(cfg.post_target_min, cfg.post_target_max)
         else:
             d["attempt_until"]["post"] = ts + 1800
